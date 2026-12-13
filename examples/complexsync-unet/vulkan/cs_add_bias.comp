@@ -1,0 +1,42 @@
+#version 450
+
+// y = a + b + bias[c] for a, b [W, H, C, F] (f32) in one pass.
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1) const uint IT = 4;     // packets per thread
+layout(constant_id = 2) const uint S4 = 1024;  // 4-element packets per plane
+layout(constant_id = 3) const uint C  = 320;
+
+layout(push_constant) uniform Params {
+    uint packets;
+    uint off_a;
+    uint off_b;
+    uint off_bias;
+    uint off_y;
+} p;
+
+layout(binding = 0) readonly buffer A { vec4 data_a[]; };
+layout(binding = 1) readonly buffer B { vec4 data_b[]; };
+layout(binding = 2) readonly buffer Bias { float data_bias[]; };
+layout(binding = 3) writeonly buffer Y { vec4 data_y[]; };
+
+void main() {
+    const uint base = gl_WorkGroupID.x * IT * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    vec4 a[IT];
+    vec4 b[IT];
+    float bias[IT];
+    [[unroll]] for (uint it = 0; it < IT; ++it) {
+        const uint i = min(base + it * gl_WorkGroupSize.x, p.packets - 1u);
+        a[it] = data_a[p.off_a + i];
+        b[it] = data_b[p.off_b + i];
+        bias[it] = data_bias[p.off_bias + (i / S4) % C];
+    }
+    [[unroll]] for (uint it = 0; it < IT; ++it) {
+        const uint i = base + it * gl_WorkGroupSize.x;
+        if (i < p.packets) {
+            data_y[p.off_y + i] = a[it] + b[it] + bias[it];
+        }
+    }
+}

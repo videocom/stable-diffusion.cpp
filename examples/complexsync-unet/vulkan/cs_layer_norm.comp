@@ -1,0 +1,72 @@
+#version 450
+
+// y = (x - mean) / sqrt(var + eps) over the first dim of x [C, tokens].
+// One subgroup normalizes one token at a time: its threads load consecutive 4-channel packets,
+// reduce with subgroup adds and write the result, so every element is read and written once.
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1) const uint IT     = 3;  // packets per thread: ceil(C / 4 / subgroup size)
+layout(constant_id = 2) const uint TOKENS = 8;  // tokens per subgroup
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint C4;      // packets per token
+    uint ldx;     // row strides and offsets in packets
+    uint ldy;
+    uint off_x;
+    uint off_y;
+    float eps;
+    float inv_c;
+} p;
+
+#ifdef X_F16
+#define XVEC f16vec4
+#else
+#define XVEC vec4
+#endif
+#ifdef OUT_F16
+#define OVEC f16vec4
+#else
+#define OVEC vec4
+#endif
+layout(binding = 0) readonly buffer X { XVEC data_x[]; };
+layout(binding = 1) writeonly buffer Y { OVEC data_y[]; };
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint warps = gl_WorkGroupSize.x / gl_SubgroupSize;
+    const uint first = (gl_WorkGroupID.x * warps + gl_SubgroupID) * TOKENS;
+    for (uint t = 0; t < TOKENS; ++t) {
+        const uint row = first + t;
+        if (row >= p.M) {
+            break;
+        }
+        vec4 v[IT];
+        vec4 s = vec4(0.0);
+        [[unroll]] for (uint i = 0; i < IT; ++i) {
+            const uint c = i * gl_SubgroupSize + lane;
+            v[i] = c < p.C4 ? vec4(data_x[p.off_x + row * p.ldx + c]) : vec4(0.0);
+            s += v[i];
+        }
+        const float mean = subgroupAdd(s.x + s.y + s.z + s.w) * p.inv_c;
+        vec4 q = vec4(0.0);
+        [[unroll]] for (uint i = 0; i < IT; ++i) {
+            const uint c = i * gl_SubgroupSize + lane;
+            v[i] = c < p.C4 ? v[i] - mean : vec4(0.0);
+            q += v[i] * v[i];
+        }
+        const float rstd = inversesqrt(subgroupAdd(q.x + q.y + q.z + q.w) * p.inv_c + p.eps);
+        [[unroll]] for (uint i = 0; i < IT; ++i) {
+            const uint c = i * gl_SubgroupSize + lane;
+            if (c < p.C4) {
+                data_y[p.off_y + row * p.ldy + c] = OVEC(v[i] * rstd);
+            }
+        }
+    }
+}

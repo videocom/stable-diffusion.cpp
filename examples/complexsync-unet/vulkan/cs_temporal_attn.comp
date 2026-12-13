@@ -1,0 +1,115 @@
+#version 450
+
+// Self-attention over the L tokens of each sequence, from a fused qkv tensor [3C, L, B] to out [C, L, B].
+// One workgroup takes one sequence and a slab of HC whole heads. It stages q, k and v for the slab in
+// shared memory as fp16, computes the HC * L * L scores in fp32, normalizes each row, and writes the
+// weighted sums of v. Nothing is permuted or cast outside the kernel.
+//
+//   sq: [ q | k | v ]   Each block is [L][SL4] packets of 4 channels, heads contiguous within a token.
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1) const uint L  = 16;
+layout(constant_id = 2) const uint D4 = 10;  // head size in packets
+layout(constant_id = 3) const uint HC = 8;   // heads per workgroup
+
+layout(push_constant) uniform Params {
+    uint C4;      // packets per token in q, k, v and the output
+    uint ldx;     // qkv row stride in packets
+    uint off_x;
+    uint off_y;
+    float scale;
+} p;
+
+#ifdef X_F16
+#define XVEC f16vec4
+#else
+#define XVEC vec4
+#endif
+#ifdef OUT_F16
+#define OVEC f16vec4
+#else
+#define OVEC vec4
+#endif
+layout(binding = 0) readonly buffer X { XVEC data_x[]; };
+layout(binding = 1) writeonly buffer Y { OVEC data_y[]; };
+
+const uint WG     = gl_WorkGroupSize.x;
+const uint SL4    = HC * D4;
+const uint TOK    = L * SL4;
+const uint ITEMS  = 3 * TOK;
+const uint CH     = 5;                                  // loads issued together
+const uint ROUNDS = (ITEMS + WG * CH - 1) / (WG * CH);
+const uint SCORES = HC * L * L;
+const uint ROWS   = HC * L;
+
+shared f16vec4 sq[ITEMS];
+shared float sp[SCORES];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row0 = gl_WorkGroupID.y * L;
+    const uint col0 = gl_WorkGroupID.x * SL4;
+
+    for (uint n = 0; n < ROUNDS; ++n) {
+        XVEC v[CH];
+        [[unroll]] for (uint i = 0; i < CH; ++i) {
+            const uint idx = min((n * CH + i) * WG + tid, ITEMS - 1u);
+            const uint part = idx / TOK;
+            const uint rem = idx - part * TOK;
+            const uint tok = rem / SL4;
+            v[i] = data_x[p.off_x + (row0 + tok) * p.ldx + part * p.C4 + col0 + (rem - tok * SL4)];
+        }
+        [[unroll]] for (uint i = 0; i < CH; ++i) {
+            const uint idx = (n * CH + i) * WG + tid;
+            if (idx < ITEMS) {
+                sq[idx] = f16vec4(v[i]);
+            }
+        }
+    }
+    barrier();
+
+    for (uint idx = tid; idx < SCORES; idx += WG) {
+        const uint h = idx / (L * L);
+        const uint i = (idx / L) % L;
+        const uint j = idx % L;
+        float s = 0.0;
+        for (uint c = 0; c < D4; ++c) {
+            s += dot(vec4(sq[i * SL4 + h * D4 + c]), vec4(sq[TOK + j * SL4 + h * D4 + c]));
+        }
+        sp[idx] = s * p.scale;
+    }
+    barrier();
+
+    for (uint r = tid; r < ROWS; r += WG) {
+        float e[L];
+        float m = sp[r * L];
+        [[unroll]] for (uint j = 0; j < L; ++j) {
+            e[j] = sp[r * L + j];
+            m = max(m, e[j]);
+        }
+        float sum = 0.0;
+        [[unroll]] for (uint j = 0; j < L; ++j) {
+            e[j] = exp(e[j] - m);
+            sum += e[j];
+        }
+        [[unroll]] for (uint j = 0; j < L; ++j) {
+            sp[r * L + j] = e[j] / sum;
+        }
+    }
+    barrier();
+
+    for (uint idx = tid; idx < TOK; idx += WG) {
+        const uint i = idx / SL4;
+        const uint cp = idx - i * SL4;
+        const uint h = cp / D4;
+        vec4 acc = vec4(0.0);
+        [[unroll]] for (uint j = 0; j < L; ++j) {
+            acc += sp[(h * L + i) * L + j] * vec4(sq[2 * TOK + j * SL4 + cp]);
+        }
+        data_y[p.off_y + (row0 + i) * p.C4 + col0 + cp] = OVEC(acc);
+    }
+}

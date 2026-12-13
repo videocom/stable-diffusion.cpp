@@ -1,0 +1,67 @@
+#version 450
+
+// Turns per-plane sums into y = x * A + B per (frame, channel) for GroupNorm over [W, H, C, F].
+// in_bias is a per-channel constant added to x before the norm (a conv bias), folded in exactly:
+// sum(x + b) = sum + n b, sum((x + b)^2) = sumsq + 2 b sum + n b^2.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint C;
+    uint F;
+    uint Cg;         // channels per group
+    uint flags;
+    float n;         // elements per plane
+    float eps;
+    uint off_s;
+    uint off_g;
+    uint off_b;
+    uint off_ib;
+    uint off_ab;
+} p;
+
+const uint FLAG_PER_FRAME = 2u;
+const uint FLAG_AFFINE    = 4u;
+const uint FLAG_IN_BIAS   = 8u;
+
+layout(binding = 0) readonly buffer St { vec2 data_s[]; };
+layout(binding = 1) readonly buffer G { float data_g[]; };
+layout(binding = 2) readonly buffer B { float data_b[]; };
+layout(binding = 3) readonly buffer IB { float data_ib[]; };
+layout(binding = 4) writeonly buffer AB { vec2 data_ab[]; };
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= p.C * p.F) {
+        return;
+    }
+    const uint f = i / p.C;
+    const uint c = i - f * p.C;
+    const uint g0 = (c / p.Cg) * p.Cg;
+    const bool per_frame = (p.flags & FLAG_PER_FRAME) != 0u;
+    const bool in_bias = (p.flags & FLAG_IN_BIAS) != 0u;
+    const uint f0 = per_frame ? f : 0u;
+    const uint f1 = per_frame ? f + 1u : p.F;
+    float sum = 0.0;
+    float sq = 0.0;
+    for (uint k = 0; k < p.Cg; ++k) {
+        const float b = in_bias ? data_ib[p.off_ib + g0 + k] : 0.0;
+        float cs = 0.0;
+        float cq = 0.0;
+        for (uint ff = f0; ff < f1; ++ff) {
+            const vec2 s = data_s[p.off_s + ff * p.C + g0 + k];
+            cs += s.x;
+            cq += s.y;
+        }
+        const float planes = float(f1 - f0);
+        sum += cs + planes * p.n * b;
+        sq += cq + 2.0 * b * cs + planes * p.n * b * b;
+    }
+    const float count = p.n * float(p.Cg) * float(f1 - f0);
+    const float mean = sum / count;
+    const float rstd = inversesqrt(sq / count - mean * mean + p.eps);
+    const bool affine = (p.flags & FLAG_AFFINE) != 0u;
+    const float a = (affine ? data_g[p.off_g + c] : 1.0) * rstd;
+    const float bias = in_bias ? data_ib[p.off_ib + c] : 0.0;
+    data_ab[p.off_ab + i] = vec2(a, (affine ? data_b[p.off_b + c] : 0.0) + (bias - mean) * a);
+}

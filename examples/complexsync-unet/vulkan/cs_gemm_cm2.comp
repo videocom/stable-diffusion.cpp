@@ -1,0 +1,226 @@
+#version 460
+
+// D[m][n] = epilogue(sum_k X[m][k] * W[n][k]) with NV_cooperative_matrix2.
+// Rows are tokens and columns are output channels, so D is stored without a transpose.
+// Variants: X_F32 (X decoded to fp16 on load), ACC_F16, OUT_F16 (D and residual are fp16),
+// GEGLU (two accumulators: W rows [0, N) and [N, 2N), out = a * gelu_erf(g)).
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_NV_cooperative_matrix2 : enable
+#extension GL_EXT_buffer_reference : enable
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint WG = 256;
+layout(constant_id = 1) const uint BM = 128;
+layout(constant_id = 2) const uint BN = 128;
+layout(constant_id = 3) const uint BK = 32;
+// 1: X/W offsets and row strides are multiples of 8 elements (16 bytes), so tile loads can be vectorized.
+layout(constant_id = 4) const uint ALIGNED = 0;
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint N;
+    uint K;
+    uint lda;
+    uint ldw;
+    uint ldr;
+    uint ldd;
+    uint off_x;
+    uint off_w;
+    uint off_b;
+    uint off_r;
+    uint off_d;
+    uint flags;
+    float alpha;
+    uint ldb;           // bias row stride
+    uint bias_period;   // output row r uses bias row r % bias_period
+} p;
+
+const uint FLAG_BIAS = 1u;
+const uint FLAG_RES  = 2u;
+
+#ifdef X_F32
+layout(binding = 0) readonly buffer X { vec4 data_x[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer decodeBufF32 {
+    readonly vec4 block;
+};
+float16_t decodeF32(const in decodeBufF32 bl, const in uint blockCoords[2], const in uint coordInBlock[2]) {
+    return float16_t(bl.block[coordInBlock[1]]);
+}
+#define DECODE_X , decodeF32
+#else
+layout(binding = 0) readonly buffer X { float16_t data_x[]; };
+#define DECODE_X
+#endif
+layout(binding = 1) readonly buffer Wt { float16_t data_w[]; };
+layout(binding = 2) readonly buffer Bias { float data_b[]; };
+#ifdef OUT_F16
+layout(binding = 3) readonly buffer R { float16_t data_r[]; };
+layout(binding = 4) writeonly buffer D { float16_t data_d[]; };
+#else
+layout(binding = 3) readonly buffer R { float data_r[]; };
+layout(binding = 4) writeonly buffer D { float data_d[]; };
+#endif
+
+#ifdef ACC_F16
+#define ACC_T float16_t
+#else
+#define ACC_T float
+#endif
+
+const float p_erf  = 0.3275911f;
+const float a1_erf = 0.254829592f;
+const float a2_erf = -0.284496736f;
+const float a3_erf = 1.421413741f;
+const float a4_erf = -1.453152027f;
+const float a5_erf = 1.061405429f;
+
+float gelu_erf(float a) {
+    const float z = a * 0.70710678118654752f;
+    const float x = abs(z);
+    const float t = 1.0f / (1.0f + p_erf * x);
+    const float y = 1.0f - (((((a5_erf * t + a4_erf) * t) + a3_erf) * t + a2_erf) * t + a1_erf) * t * exp(-x * x);
+    return 0.5f * a * (1.0f + sign(z) * y);
+}
+
+float finish(const uint r, const uint c, float v) {
+    v *= p.alpha;
+    if ((p.flags & FLAG_RES) != 0u && r < p.M && c < p.N) {
+        v += float(data_r[p.off_r + r * p.ldr + c]);
+    }
+    return v;
+}
+
+uint bias_index(const uint r, const uint c) {
+    const uint br = p.bias_period == 1u ? 0u : r % p.bias_period;
+    return p.off_b + br * p.ldb + c;
+}
+
+float epilogue(const in uint row, const in uint col, const in float v, const in uint row0, const in uint col0) {
+    const uint r = row0 + row;
+    const uint c = col0 + col;
+    float x = v;
+    if ((p.flags & FLAG_BIAS) != 0u && c < p.N) {
+        x += data_b[bias_index(r, c)];
+    }
+    return finish(r, c, x);
+}
+
+float epilogue_geglu(const in uint row, const in uint col, const in float a, const in float g, const in uint row0, const in uint col0) {
+    const uint r = row0 + row;
+    const uint c = col0 + col;
+    float av = a;
+    float gv = g;
+    if ((p.flags & FLAG_BIAS) != 0u && c < p.N) {
+        const uint bi = bias_index(r, c);
+        av += data_b[bi];
+        gv += data_b[bi + p.N];
+    }
+    return finish(r, c, av * gelu_erf(gv));
+}
+
+void main() {
+    const uint n0 = gl_WorkGroupID.x * BN;
+    const uint m0 = gl_WorkGroupID.y * BM;
+#ifdef GEGLU
+    const uint w_rows = 2u * p.N;
+#else
+    const uint w_rows = p.N;
+#endif
+
+    tensorViewNV<2, false, 1, 0> transpose = createTensorViewNV(2, false, 1, 0);
+
+    coopmat<ACC_T, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> acc = coopmat<ACC_T, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0.0);
+#ifdef GEGLU
+    coopmat<ACC_T, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> acc_g = coopmat<ACC_T, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0.0);
+#endif
+
+    const bool full = m0 + BM <= p.M && n0 + BN <= p.N && (p.K % BK) == 0;
+    if (full) {
+        uint lda   = p.lda;
+        uint ldw   = p.ldw;
+        uint off_x = p.off_x;
+        uint off_w = p.off_w;
+        uint K     = p.K;
+        if (ALIGNED != 0) {
+#ifndef X_F32
+            lda &= ~7u;
+            off_x &= ~7u;
+#endif
+            ldw &= ~7u;
+            off_w &= ~7u;
+            K &= ~(BK - 1u);
+        }
+        tensorLayoutNV<2> lx = createTensorLayoutNV(2);
+        tensorLayoutNV<2> lw = createTensorLayoutNV(2);
+#ifdef X_F32
+        lx = setTensorLayoutBlockSizeNV(lx, 1, 4);
+#endif
+        lx = setTensorLayoutDimensionNV(lx, p.M, K);
+        lw = setTensorLayoutDimensionNV(lw, w_rows, K);
+        lx = setTensorLayoutStrideNV(lx, lda, 1);
+        lw = setTensorLayoutStrideNV(lw, ldw, 1);
+        [[dont_unroll]] for (uint k = 0; k < K; k += BK) {
+            coopmat<float16_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> b;
+            coopMatLoadTensorNV(a, data_x, off_x, sliceTensorLayoutNV(lx, m0, BM, k, BK) DECODE_X);
+            coopMatLoadTensorNV(b, data_w, off_w, sliceTensorLayoutNV(lw, n0, BN, k, BK), transpose);
+            acc = coopMatMulAdd(a, b, acc);
+#ifdef GEGLU
+            coopMatLoadTensorNV(b, data_w, off_w, sliceTensorLayoutNV(lw, p.N + n0, BN, k, BK), transpose);
+            acc_g = coopMatMulAdd(a, b, acc_g);
+#endif
+        }
+    } else {
+        tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> lx = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+        tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> lw = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+#ifdef X_F32
+        lx = setTensorLayoutBlockSizeNV(lx, 1, 4);
+#endif
+        lx = setTensorLayoutDimensionNV(lx, p.M, p.K);
+        lw = setTensorLayoutDimensionNV(lw, w_rows, p.K);
+        lx = setTensorLayoutStrideNV(lx, p.lda, 1);
+        lw = setTensorLayoutStrideNV(lw, p.ldw, 1);
+        for (uint k = 0; k < p.K; k += BK) {
+            coopmat<float16_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> b;
+            coopMatLoadTensorNV(a, data_x, p.off_x, sliceTensorLayoutNV(lx, m0, BM, k, BK) DECODE_X);
+#ifdef GEGLU
+            // Gate rows must not bleed into the value half, so clamp each half to N rows.
+            tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> lv = setTensorLayoutDimensionNV(lw, p.N, p.K);
+            coopMatLoadTensorNV(b, data_w, p.off_w, sliceTensorLayoutNV(lv, n0, BN, k, BK), transpose);
+            acc = coopMatMulAdd(a, b, acc);
+            coopMatLoadTensorNV(b, data_w, p.off_w + p.N * p.ldw, sliceTensorLayoutNV(lv, n0, BN, k, BK), transpose);
+            acc_g = coopMatMulAdd(a, b, acc_g);
+#else
+            coopMatLoadTensorNV(b, data_w, p.off_w, sliceTensorLayoutNV(lw, n0, BN, k, BK), transpose);
+            acc = coopMatMulAdd(a, b, acc);
+#endif
+        }
+    }
+
+    coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> f = coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(acc);
+#ifdef GEGLU
+    coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> fg = coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(acc_g);
+    coopMatPerElementNV(f, f, epilogue_geglu, fg, m0, n0);
+#else
+    if (p.flags != 0u || p.alpha != 1.0f) {
+        coopMatPerElementNV(f, f, epilogue, m0, n0);
+    }
+#endif
+
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> ld = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+    ld = setTensorLayoutDimensionNV(ld, p.M, p.N);
+    ld = setTensorLayoutStrideNV(ld, p.ldd, 1);
+#ifdef OUT_F16
+    coopmat<float16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> o = coopmat<float16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(f);
+    coopMatStoreTensorNV(o, data_d, p.off_d, sliceTensorLayoutNV(ld, m0, BM, n0, BN));
+#else
+    coopMatStoreTensorNV(f, data_d, p.off_d, sliceTensorLayoutNV(ld, m0, BM, n0, BN));
+#endif
+}

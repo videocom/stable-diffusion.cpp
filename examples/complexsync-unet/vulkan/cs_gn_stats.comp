@@ -1,0 +1,53 @@
+#version 450
+
+// Per-plane sum and sum of squares of x [W, H, C, F] (f32). One subgroup reduces one plane at a time.
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1) const uint CH     = 8;  // loads issued together
+layout(constant_id = 2) const uint NCH    = 4;  // chunks per plane: ceil(packets / subgroup size / CH)
+layout(constant_id = 3) const uint PLANES = 1;  // planes per subgroup
+
+layout(push_constant) uniform Params {
+    uint planes;
+    uint S4;      // 4-element packets per plane
+    uint off_x;   // in packets
+    uint off_s;   // in vec2
+} p;
+
+layout(binding = 0) readonly buffer X { vec4 data_x[]; };
+layout(binding = 1) writeonly buffer St { vec2 data_s[]; };
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint warps = gl_WorkGroupSize.x / gl_SubgroupSize;
+    const uint first = (gl_WorkGroupID.x * warps + gl_SubgroupID) * PLANES;
+    for (uint t = 0; t < PLANES; ++t) {
+        const uint plane = first + t;
+        if (plane >= p.planes) {
+            break;
+        }
+        const uint base = p.off_x + plane * p.S4;
+        vec4 s = vec4(0.0);
+        vec4 q = vec4(0.0);
+        for (uint n = 0; n < NCH; ++n) {
+            vec4 v[CH];
+            [[unroll]] for (uint i = 0; i < CH; ++i) {
+                const uint c = (n * CH + i) * gl_SubgroupSize + lane;
+                v[i] = c < p.S4 ? data_x[base + c] : vec4(0.0);
+            }
+            [[unroll]] for (uint i = 0; i < CH; ++i) {
+                s += v[i];
+                q += v[i] * v[i];
+            }
+        }
+        const float sum = subgroupAdd(s.x + s.y + s.z + s.w);
+        const float sq = subgroupAdd(q.x + q.y + q.z + q.w);
+        if (lane == 0) {
+            data_s[p.off_s + plane] = vec2(sum, sq);
+        }
+    }
+}

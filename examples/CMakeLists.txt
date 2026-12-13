@@ -39,3 +39,4 @@ endfunction()
 
 add_subdirectory(cli)
 add_subdirectory(server)
+add_subdirectory(complexsync-unet)

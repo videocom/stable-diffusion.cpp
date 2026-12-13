@@ -1,0 +1,43 @@
+#version 450
+
+// y = act(x * A + B) with A, B per plane of x [W, H, C, F] (f32).
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1) const uint IT = 4;     // packets per thread
+layout(constant_id = 2) const uint S4 = 1024;  // 4-element packets per plane
+
+layout(push_constant) uniform Params {
+    uint packets;
+    uint off_x;
+    uint off_ab;
+    uint off_y;
+    uint silu;
+} p;
+
+layout(binding = 0) readonly buffer X { vec4 data_x[]; };
+layout(binding = 1) readonly buffer AB { vec2 data_ab[]; };
+layout(binding = 2) writeonly buffer Y { vec4 data_y[]; };
+
+void main() {
+    const uint base = gl_WorkGroupID.x * IT * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    vec4 v[IT];
+    vec2 ab[IT];
+    [[unroll]] for (uint it = 0; it < IT; ++it) {
+        const uint i = base + it * gl_WorkGroupSize.x;
+        const bool inside = i < p.packets;
+        v[it] = inside ? data_x[p.off_x + i] : vec4(0.0);
+        ab[it] = inside ? data_ab[p.off_ab + i / S4] : vec2(0.0);
+    }
+    [[unroll]] for (uint it = 0; it < IT; ++it) {
+        const uint i = base + it * gl_WorkGroupSize.x;
+        if (i < p.packets) {
+            vec4 y = v[it] * ab[it].x + ab[it].y;
+            if (p.silu != 0u) {
+                y = y / (1.0 + exp(-y));
+            }
+            data_y[p.off_y + i] = y;
+        }
+    }
+}

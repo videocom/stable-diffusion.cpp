@@ -1,0 +1,313 @@
+#version 450
+
+// D[m][n] = epilogue(sum_k X[m][k] * W[n][k]) with KHR cooperative matrices and fp16 accumulation.
+// One workgroup computes BS_M tokens by BS_N accumulator columns. Each stage copies BK input channels
+// of the X and W tiles into shared memory, then every subgroup multiplies its WM x WN tile from there.
+//
+//   smem: [ X tile | W tile ]   Both are [rows][BK + 8] halves with stride RS4 (in f16vec4).
+//           ^ 0      ^ B_BASE   X rows are tokens (row-major A), W rows are channels (column-major B).
+//
+// After the last stage the accumulators are staged in smem as [OUT_ROWS][BS_N + 8] halves per part, so
+// the epilogue can add bias and residual, apply GEGLU and mask the edges with coalesced writes.
+// GEGLU: columns [0, BS_N / 2) hold the value rows of W and [BS_N / 2, BS_N) the gate rows.
+// Buffers are addressed in 16-byte packets (bias, residual and output in 4-element packets).
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1) const uint BS_M     = 128;  // tokens per workgroup
+layout(constant_id = 2) const uint BS_N     = 128;  // accumulator columns per workgroup
+layout(constant_id = 3) const uint BK       = 64;   // input channels per stage, a multiple of 16
+layout(constant_id = 4) const uint WM       = 64;   // tokens per subgroup, a multiple of 16
+layout(constant_id = 5) const uint WN       = 32;   // accumulator columns per subgroup, a multiple of 16
+layout(constant_id = 6) const uint OUT_ROWS = 128;  // tokens per output staging part
+// Timing aid: 1 skips the loads after the first stage, 2 skips the matrix products.
+layout(constant_id = 7) const uint DEBUG    = 0;
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint N;
+    uint K;
+    uint lda;
+    uint ldw;
+    uint ldr;
+    uint ldd;
+    uint off_x;
+    uint off_w;
+    uint off_b;
+    uint off_r;
+    uint off_d;
+    uint flags;
+    float alpha;
+    uint ldb;
+    uint bias_period;   // output row r uses bias row r % bias_period
+} p;
+
+const uint FLAG_BIAS = 1u;
+const uint FLAG_RES  = 2u;
+
+#ifdef X_F32
+layout(binding = 0) readonly buffer X { vec4 data_x[]; };
+const uint XP = 4;
+#else
+layout(binding = 0) readonly buffer X { uvec4 data_x[]; };
+const uint XP = 8;
+#endif
+layout(binding = 1) readonly buffer Wt { uvec4 data_w[]; };
+layout(binding = 2) readonly buffer Bias { vec4 data_b[]; };
+#ifdef OUT_F16
+#define OVEC f16vec4
+#else
+#define OVEC vec4
+#endif
+layout(binding = 3) readonly buffer R { OVEC data_r[]; };
+layout(binding = 4) writeonly buffer D { OVEC data_d[]; };
+
+const uint WG       = gl_WorkGroupSize.x;
+const uint FN       = 16;
+// Each subgroup owns a WM x WN tile of 16 x FN fragments.
+const uint FR       = WM / 16;
+const uint FC       = WN / FN;
+const uint WARPS_N  = BS_N / WN;
+const uint WARPS    = (BS_M / WM) * WARPS_N;
+// Padding distributes matrix loads across banks. coopMatLoad strides and offsets must be 16-byte aligned.
+const uint RS4      = (BK + 8) / 4;
+const uint B_BASE   = BS_M * RS4;
+const uint PASS_LEN = (BS_M + BS_N) * RS4;
+const uint OS4      = (BS_N + 8) / 4;
+const uint OUT_LEN  = OUT_ROWS * OS4;
+const uint SMEM_LEN = PASS_LEN > OUT_LEN ? PASS_LEN : OUT_LEN;
+shared f16vec4 smem[SMEM_LEN];
+
+// Threads take packets in channel order within a row to coalesce loads.
+const uint XG       = BK / XP;
+const uint X_ITEMS  = BS_M * XG;
+const uint X_IT     = (X_ITEMS + WG - 1) / WG;
+const uint WGK      = BK / 8;
+const uint W_ITEMS  = BS_N * WGK;
+const uint W_IT     = (W_ITEMS + WG - 1) / WG;
+
+uint tid = gl_LocalInvocationID.x;
+uint m0, n0;
+
+#ifdef X_F32
+vec4 xv[X_IT];
+#else
+uvec4 xv[X_IT];
+#endif
+uvec4 wv[W_IT];
+uint xbase[X_IT];
+bool xin[X_IT];
+uint wbase[W_IT];
+bool win[W_IT];
+
+void setupItems() {
+    [[unroll]] for (uint it = 0; it < X_IT; ++it) {
+        const uint i = it * WG + tid;
+        const uint row = i / XG;
+        const uint g = i - row * XG;
+        xin[it] = i < X_ITEMS && m0 + row < p.M;
+        xbase[it] = p.off_x + min(m0 + row, p.M - 1u) * p.lda + g;
+    }
+    [[unroll]] for (uint it = 0; it < W_IT; ++it) {
+        const uint i = it * WG + tid;
+        const uint col = i / WGK;
+        const uint g = i - col * WGK;
+#ifdef GEGLU
+        const uint c = col < BS_N / 2 ? col : col - BS_N / 2;
+        const uint n = n0 + c + (col < BS_N / 2 ? 0u : p.N);
+#else
+        const uint c = col;
+        const uint n = n0 + c;
+#endif
+        win[it] = i < W_ITEMS && n0 + c < p.N;
+        wbase[it] = p.off_w + (win[it] ? n : 0u) * p.ldw + g;
+    }
+}
+
+// Loads are unconditional and nothing reads them before storeStage, so a thread keeps all of its
+// loads in flight at once. Padding items read a clamped address and are zeroed on store.
+void loadStage(const uint s) {
+    [[unroll]] for (uint it = 0; it < X_IT; ++it) {
+        xv[it] = data_x[xbase[it] + s * XG];
+    }
+    [[unroll]] for (uint it = 0; it < W_IT; ++it) {
+        wv[it] = data_w[wbase[it] + s * WGK];
+    }
+}
+
+void storeStage() {
+    [[unroll]] for (uint it = 0; it < X_IT; ++it) {
+        const uint i = it * WG + tid;
+        if (i < X_ITEMS) {
+            const uint row = i / XG;
+            const uint g = i - row * XG;
+#ifdef X_F32
+            smem[row * RS4 + g] = xin[it] ? f16vec4(xv[it]) : f16vec4(0.0);
+#else
+            const uvec4 v = xin[it] ? xv[it] : uvec4(0);
+            smem[row * RS4 + g * 2 + 0] = f16vec4(unpackFloat2x16(v.x), unpackFloat2x16(v.y));
+            smem[row * RS4 + g * 2 + 1] = f16vec4(unpackFloat2x16(v.z), unpackFloat2x16(v.w));
+#endif
+        }
+    }
+    [[unroll]] for (uint it = 0; it < W_IT; ++it) {
+        const uint i = it * WG + tid;
+        if (i < W_ITEMS) {
+            const uint col = i / WGK;
+            const uint g = i - col * WGK;
+            const uvec4 v = win[it] ? wv[it] : uvec4(0);
+            smem[B_BASE + col * RS4 + g * 2 + 0] = f16vec4(unpackFloat2x16(v.x), unpackFloat2x16(v.y));
+            smem[B_BASE + col * RS4 + g * 2 + 1] = f16vec4(unpackFloat2x16(v.z), unpackFloat2x16(v.w));
+        }
+    }
+}
+
+coopmat<float16_t, gl_ScopeSubgroup, 16, FN, gl_MatrixUseAccumulator> acc[FR * FC];
+uint warp_r, warp_c;
+
+void mmaStage() {
+    [[unroll]] for (uint kk = 0; kk < BK / 16; ++kk) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a[FR];
+        [[unroll]] for (uint i = 0; i < FR; ++i) {
+            coopMatLoad(a[i], smem, (warp_r * WM + i * 16) * RS4 + kk * 4, RS4, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        [[unroll]] for (uint j = 0; j < FC; ++j) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, FN, gl_MatrixUseB> b;
+            coopMatLoad(b, smem, B_BASE + (warp_c * WN + j * FN) * RS4 + kk * 4, RS4,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0; i < FR; ++i) {
+                acc[j * FR + i] = coopMatMulAdd(a[i], b, acc[j * FR + i]);
+            }
+        }
+    }
+}
+
+const float p_erf  = 0.3275911f;
+const float a1_erf = 0.254829592f;
+const float a2_erf = -0.284496736f;
+const float a3_erf = 1.421413741f;
+const float a4_erf = -1.453152027f;
+const float a5_erf = 1.061405429f;
+
+vec4 gelu_erf(const vec4 a) {
+    const vec4 z = a * 0.70710678118654752f;
+    const vec4 x = abs(z);
+    const vec4 t = 1.0f / (1.0f + p_erf * x);
+    const vec4 y = 1.0f - (((((a5_erf * t + a4_erf) * t) + a3_erf) * t + a2_erf) * t + a1_erf) * t * exp(-x * x);
+    return 0.5f * a * (1.0f + sign(z) * y);
+}
+
+#ifdef GEGLU
+const uint NOUT     = BS_N / 2;
+#else
+const uint NOUT     = BS_N;
+#endif
+// A thread keeps one 4-channel group and walks the tokens, so a subgroup writes consecutive channels.
+const uint NG       = NOUT / 4;
+const uint RPI      = WG / NG;
+const uint OUT_IT   = (OUT_ROWS + RPI - 1) / RPI;
+
+void writeOut(const uint part) {
+    const uint cg = tid % NG;
+    const uint col4 = (n0 + cg * 4) / 4;
+    if (n0 + cg * 4 >= p.N) {
+        return;
+    }
+    const bool has_bias = (p.flags & FLAG_BIAS) != 0u;
+    const bool has_res = (p.flags & FLAG_RES) != 0u;
+    const bool row_bias = has_bias && p.bias_period != 1u;
+    vec4 bias = vec4(0.0);
+#ifdef GEGLU
+    vec4 bias_g = vec4(0.0);
+#endif
+    if (has_bias && !row_bias) {
+        bias = data_b[p.off_b + col4];
+#ifdef GEGLU
+        bias_g = data_b[p.off_b + col4 + p.N / 4];
+#endif
+    }
+    // Issue every residual load before the first use so they overlap.
+    OVEC res[OUT_IT];
+    [[unroll]] for (uint it = 0; it < OUT_IT; ++it) {
+        const uint r = tid / NG + it * RPI;
+        const uint row = m0 + part * OUT_ROWS + r;
+        res[it] = has_res && r < OUT_ROWS && row < p.M ? data_r[p.off_r + row * p.ldr + col4] : OVEC(0.0);
+    }
+    [[unroll]] for (uint it = 0; it < OUT_IT; ++it) {
+        const uint r = tid / NG + it * RPI;
+        const uint row = m0 + part * OUT_ROWS + r;
+        if (r >= OUT_ROWS || row >= p.M) {
+            continue;
+        }
+        if (row_bias) {
+            const uint bi = p.off_b + (row % p.bias_period) * p.ldb + col4;
+            bias = data_b[bi];
+#ifdef GEGLU
+            bias_g = data_b[bi + p.N / 4];
+#endif
+        }
+        vec4 v = vec4(smem[r * OS4 + cg]) + bias;
+#ifdef GEGLU
+        v *= gelu_erf(vec4(smem[r * OS4 + NG + cg]) + bias_g);
+#endif
+        v *= p.alpha;
+        v += vec4(res[it]);
+        data_d[p.off_d + row * p.ldd + col4] = OVEC(v);
+    }
+}
+
+void main() {
+    n0 = gl_WorkGroupID.x * NOUT;
+    m0 = gl_WorkGroupID.y * BS_M;
+    warp_r = gl_SubgroupID / WARPS_N;
+    warp_c = gl_SubgroupID - warp_r * WARPS_N;
+    [[unroll]] for (uint i = 0; i < FR * FC; ++i) {
+        acc[i] = coopmat<float16_t, gl_ScopeSubgroup, 16, FN, gl_MatrixUseAccumulator>(0.0);
+    }
+    // Guard the products here, not with an early return in mmaStage: that costs about 20% on NVIDIA.
+    const bool tile = WARPS * 32 == WG || gl_SubgroupID < WARPS;
+    setupItems();
+
+    // Load after MMA to limit register pressure and let another workgroup on the SM hide load latency.
+    const uint stages = p.K / BK;
+    loadStage(0);
+    storeStage();
+    barrier();
+    [[dont_unroll]] for (uint s = 0; s + 1 < stages; ++s) {
+        if (tile && (DEBUG & 2u) == 0u) {
+            mmaStage();
+        }
+        barrier();
+        if ((DEBUG & 1u) == 0u) {
+            loadStage(s + 1);
+            storeStage();
+        }
+        barrier();
+    }
+    if (tile) {
+        mmaStage();
+    }
+
+    [[unroll]] for (uint part = 0; part < BS_M / OUT_ROWS; ++part) {
+        barrier();
+        if (tile) {
+            [[unroll]] for (uint j = 0; j < FC; ++j) {
+                [[unroll]] for (uint i = 0; i < FR; ++i) {
+                    const uint row = warp_r * WM + i * 16;
+                    if (row / OUT_ROWS == part) {
+                        coopMatStore(acc[j * FR + i], smem, (row - part * OUT_ROWS) * OS4 + (warp_c * WN + j * FN) / 4,
+                                     OS4, gl_CooperativeMatrixLayoutRowMajor);
+                    }
+                }
+            }
+        }
+        barrier();
+        writeOut(part);
+    }
+}
