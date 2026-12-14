@@ -46,6 +46,7 @@ struct Options {
     bool bench_linear = false;
     bool bench_x_f16  = false;
     bool act_f16      = false;
+    bool rebuild      = false;  // run the graph once more from newly built tensors
 };
 
 struct GGUFFile {
@@ -54,7 +55,7 @@ struct GGUFFile {
     ggml_backend_buffer_t buffer = nullptr;
     std::map<std::string, ggml_tensor*> tensors;
 
-    bool load(const std::string& path, ggml_backend_t backend) {
+    bool load(const std::string& path, ggml_backend_t backend, bool weights = false) {
         gguf_init_params params = {true, &meta};
         gguf = gguf_init_from_file(path.c_str(), params);
         if (!gguf) {
@@ -65,6 +66,10 @@ struct GGUFFile {
         if (!buffer) {
             fprintf(stderr, "failed to allocate weights for %s\n", path.c_str());
             return false;
+        }
+        if (weights) {
+            // Backends that compile the graph (OpenVINO) turn only weight buffers into constants.
+            ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         }
         FILE* f = fopen(path.c_str(), "rb");
         if (!f) {
@@ -120,6 +125,8 @@ struct Builder {
     float motion_value  = 1.0f;     // the same factor as a constant, for the fused path
     ggml_type hid       = GGML_TYPE_F32;  // activation type inside the transformer blocks
     bool seq_attn       = false;          // temporal attention runs as one custom op on the fused qkv
+    ggml_context* aux   = nullptr;        // small derived constants, allocated after the graph is built
+    std::vector<std::pair<ggml_tensor*, ggml_tensor*>> row_copies;  // (copy, source weight)
 
     ggml_tensor* W(const std::string& name) const { return w.get(name); }
 
@@ -152,6 +159,19 @@ struct Builder {
             x = ggml_scale(ctx, x, alpha);
         }
         return residual ? ggml_add(ctx, x, residual) : x;
+    }
+
+    // The first `rows` rows of a 2-D weight as a tensor of its own, filled once the graph is built.
+    // A view would do, but the OpenVINO backend cannot slice a weight.
+    ggml_tensor* first_rows(ggml_tensor* w, int64_t rows) {
+        for (const auto& rc : row_copies) {
+            if (rc.second == w && rc.first->ne[1] == rows) {
+                return rc.first;
+            }
+        }
+        ggml_tensor* t = ggml_new_tensor_2d(aux, w->type, w->ne[0], rows);
+        row_copies.push_back({t, w});
+        return t;
     }
 
     bool use_direct(const ggml_tensor* wt) const {
@@ -252,6 +272,10 @@ struct Builder {
             out = ggml_flash_attn_ext(ctx, qp, k16, v16, nullptr, scale, 0.0f, 0.0f);  // [d+pad, heads, Lq, N]
             if (opt.f32_acc_attn) {
                 ggml_prec_set_acc(out, GGML_PREC_F32);
+            }
+            if (!ggml_backend_supports_op(backend, out)) {
+                // The OpenVINO backend only takes Q as a copy of a permute.
+                out = ggml_flash_attn_ext(ctx, ggml_cast(ctx, qp, GGML_TYPE_F32), k16, v16, nullptr, scale, 0.0f, 0.0f);
             }
             if (!ggml_backend_supports_op(backend, out)) {
                 out = nullptr;  // e.g. CUDA has no FA kernel for head size 160
@@ -368,7 +392,7 @@ struct Builder {
             const std::string a = b + ".attention_blocks." + std::to_string(i);
             ggml_tensor* bpe = W(a + ".to_qkv.bias_pe");
             ggml_tensor* qkv = linear(layer_norm(h), a + ".to_qkv", false, nullptr,
-                                      ggml_view_2d(ctx, bpe, bpe->ne[0], F, bpe->nb[1], 0), 1.0f, false,
+                                      first_rows(bpe, F), 1.0f, false,
                                       seq_attn ? hid : GGML_TYPE_F32);  // [3C, F, S]
             ggml_tensor* att = seq_attn ? cs_seq_attn(ctx, qkv, 8, hid)
                                         : attention(part(qkv, C, 0), part(qkv, C, 1), part(qkv, C, 2), 8);
@@ -483,7 +507,7 @@ void usage(const char* argv0) {
             "usage: %s -m stage3_unet_f16_folded.gguf -i stage3_io.gguf [-d DEVICE] [--warmup N] [--iters N]\n"
             "          [--no-fa] [--fa-f32] [--conv im2col|direct|auto] [--gn-permute] [--profile] [--fa-pad 64] [--list]\n"
             "          [--fused] [--acc-f16] [--act-f16] [--no-staged] [--tile WG,BM,BN,BK[,WM,WN,OUT_ROWS]]\n"
-            "          [--bench-linear [--bench-x-f16]]\n",
+            "          [--bench-linear [--bench-x-f16]] [--rebuild]\n",
             argv0);
 }
 
@@ -657,6 +681,7 @@ int main(int argc, char** argv) {
         else if (a == "--acc-f16") cs_cfg().acc_f16 = true;
         else if (a == "--no-staged") cs_cfg().staged = false;
         else if (a == "--act-f16") opt.act_f16 = true;
+        else if (a == "--rebuild") opt.rebuild = true;
         else if (a == "--tile") {
             cs_config& c = cs_cfg();
             if (sscanf(next().c_str(), "%d,%d,%d,%d,%d,%d,%d", &c.wg, &c.bm, &c.bn, &c.bk, &c.wm, &c.wn, &c.out_rows) < 4) {
@@ -686,6 +711,14 @@ int main(int argc, char** argv) {
         return 1;
     }
     ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    // OpenVINO compiles the graph: it needs its mode for fixed-shape models, and it computes in
+    // half precision, where the row sums of the default video GroupNorm overflow.
+    using set_fixed_graphs_t = void (*)(ggml_backend_t, bool);
+    if (auto set_fixed_graphs = (set_fixed_graphs_t)ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)), "ggml_backend_openvino_set_fixed_graphs")) {
+        set_fixed_graphs(backend, true);
+        opt.gn_permute = true;
+    }
     const int n_kernels = cs_register_kernels(ggml_backend_get_device(backend));
     printf("backend %s, cs kernels %d, flash_attn %d (acc %s), conv %s\n", ggml_backend_name(backend), n_kernels,
            opt.flash_attn, opt.f32_acc_attn ? "f32" : "default",
@@ -703,7 +736,7 @@ int main(int argc, char** argv) {
 
     GGUFFile weights, io;
     auto t_load = std::chrono::steady_clock::now();
-    if (!weights.load(opt.model_path, backend) || !io.load(opt.io_path, backend)) {
+    if (!weights.load(opt.model_path, backend, true) || !io.load(opt.io_path, backend)) {
         return 1;
     }
     printf("loaded %zu weight tensors (%.1f MiB) in %.1f s\n", weights.tensors.size(),
@@ -743,22 +776,42 @@ int main(int argc, char** argv) {
     ggml_init_params cp = {ggml_tensor_overhead() * graph_size + ggml_graph_overhead_custom(graph_size, false), nullptr, true};
     ggml_context* ctx = ggml_init(cp);
 
+    ggml_init_params ap = {ggml_tensor_overhead() * 256, nullptr, true};
+    ggml_context* aux = ggml_init(ap);
     Builder b{ctx, weights, opt, backend, motion, m_h[0]};
+    b.aux = aux;
     b.pick_hidden_type();
     printf("hidden activations %s\n", ggml_type_name(b.hid));
-    ggml_tensor* x   = ggml_cont(ctx, ggml_permute(ctx, sample, 0, 1, 3, 2));  // [W, H, C, F]
-    ggml_tensor* out = b.unet(x, t_proj, audio);                             // [W, H, 4, F]
-    out = ggml_cont(ctx, ggml_permute(ctx, out, 0, 1, 3, 2));                  // [W, H, F, 4] = torch (1, 4, 16, H, W)
-    ggml_set_name(out, "sample_out");
-    ggml_set_output(out);
-
-    ggml_cgraph* gf = ggml_new_graph_custom(ctx, graph_size, false);
-    ggml_build_forward_expand(gf, out);
+    auto build_graph = [&](ggml_context* c, ggml_tensor*& result) {
+        b.ctx = c;
+        ggml_tensor* x = ggml_cont(c, ggml_permute(c, sample, 0, 1, 3, 2));  // [W, H, C, F]
+        result = b.unet(x, t_proj, audio);                                 // [W, H, 4, F]
+        result = ggml_cont(c, ggml_permute(c, result, 0, 1, 3, 2));          // [W, H, F, 4] = torch (1, 4, 16, H, W)
+        ggml_set_name(result, "sample_out");
+        ggml_set_output(result);
+        ggml_cgraph* g = ggml_new_graph_custom(c, graph_size, false);
+        ggml_build_forward_expand(g, result);
+        return g;
+    };
+    ggml_tensor* out = nullptr;
+    ggml_cgraph* gf  = build_graph(ctx, out);
     int n_custom = 0;
     for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
         n_custom += ggml_graph_node(gf, i)->op == GGML_OP_CUSTOM;
     }
     printf("graph nodes %d (custom %d)\n", ggml_graph_n_nodes(gf), n_custom);
+
+    ggml_backend_buffer_t aux_buf = nullptr;
+    if (!b.row_copies.empty()) {
+        aux_buf = ggml_backend_alloc_ctx_tensors(aux, backend);
+        ggml_backend_buffer_set_usage(aux_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        std::vector<uint8_t> rows;
+        for (const auto& rc : b.row_copies) {
+            rows.resize(ggml_nbytes(rc.first));
+            ggml_backend_tensor_get(rc.second, rows.data(), 0, rows.size());
+            ggml_backend_tensor_set(rc.first, rows.data(), 0, rows.size());
+        }
+    }
 
     int unsupported = 0;
     for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
@@ -786,8 +839,8 @@ int main(int argc, char** argv) {
 
     printf("first_call_ms %.1f\n", run_timed(sched, backend, gf));
 
-    {
-        const std::vector<float> got = read_f32(out);
+    auto compare = [&](ggml_tensor* result) {
+        const std::vector<float> got = read_f32(result);
         const std::vector<float> exp = read_f32(ref);
         double max_abs = 0, sum_abs = 0, ref_max = 0;
         size_t nan = 0;
@@ -805,7 +858,8 @@ int main(int argc, char** argv) {
         printf("max_abs %.6g\n", max_abs);
         printf("mean_abs %.6g\n", sum_abs / (double)got.size());
         printf("non_finite %zu\n", nan);
-    }
+    };
+    compare(out);
 
     if (opt.profile) {
         // Node-by-node timing with a sync after each node: breaks backend fusion and adds
@@ -877,10 +931,33 @@ int main(int argc, char** argv) {
         printf(" %.1f", t);
     }
     printf("\n");
+    printf("output of the last call:\n");
+    compare(out);
+
+    ggml_context* ctx2 = nullptr;
+    if (opt.rebuild) {
+        // What an engine that builds its graph for every call does. A backend that compiles graphs
+        // has to recognize this one, or the call pays for a compilation.
+        ctx2 = ggml_init(cp);
+        ggml_tensor* out2 = nullptr;
+        ggml_cgraph* gf2   = build_graph(ctx2, out2);
+        ggml_backend_sched_reset(sched);
+        if (!ggml_backend_sched_alloc_graph(sched, gf2)) {
+            fprintf(stderr, "failed to allocate the rebuilt compute graph\n");
+            return 1;
+        }
+        printf("rebuilt_first_call_ms %.1f\n", run_timed(sched, backend, gf2));
+        printf("rebuilt_second_call_ms %.1f\n", run_timed(sched, backend, gf2));
+        printf("output of the rebuilt graph:\n");
+        compare(out2);
+    }
 
     ggml_backend_sched_free(sched);
     ggml_backend_buffer_free(in_buf);
+    ggml_backend_buffer_free(aux_buf);
     ggml_free(in_ctx);
+    ggml_free(aux);
+    ggml_free(ctx2);
     ggml_free(ctx);
     ggml_backend_free(cpu);
     ggml_backend_free(backend);
