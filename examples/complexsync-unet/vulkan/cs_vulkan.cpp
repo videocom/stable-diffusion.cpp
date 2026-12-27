@@ -511,7 +511,7 @@ struct GnStats {
 struct GnFinal {
     uint32_t C, F, Cg, flags;
     float n, eps;
-    uint32_t off_s, off_g, off_b, off_ib, off_ab;
+    uint32_t off_s, off_g, off_b, off_ib, off_ab, off_mx;
 };
 struct GnApply {
     uint32_t packets, off_x, off_ab, off_y, silu;
@@ -550,13 +550,14 @@ ggml_status gn_execute(const ggml_ext_execution_context* e, ggml_tensor* const* 
     const ggml_tensor* gamma = (a->flags & CS_GN_AFFINE) ? node->src[i++] : x;
     const ggml_tensor* beta  = (a->flags & CS_GN_AFFINE) ? node->src[i++] : x;
     const ggml_tensor* ib    = (a->flags & CS_GN_IN_BIAS) ? node->src[i++] : x;
+    const ggml_tensor* mix   = (a->flags & CS_GN_MIX) ? node->src[i++] : x;
     const size_t table       = gn_table_bytes(x);
 
-    // 0 x, 1 gamma, 2 beta, 3 in_bias, 4 out, 5 plane sums, 6 scale and shift
-    ggml_ext_vulkan_binding b[7] = {{x}, {gamma}, {beta}, {ib}, {node}, {nullptr, e->workspace, 0, table},
-                                    {nullptr, e->workspace, table, table}};
-    ggml_ext_vulkan_buffer_info info[7];
-    for (int k = 0; k < 7; ++k) {
+    // 0 x, 1 gamma, 2 beta, 3 in_bias, 4 out, 5 plane sums, 6 scale and shift, 7 mix
+    ggml_ext_vulkan_binding b[8] = {{x}, {gamma}, {beta}, {ib}, {node}, {nullptr, e->workspace, 0, table},
+                                    {nullptr, e->workspace, table, table}, {mix}};
+    ggml_ext_vulkan_buffer_info info[8];
+    for (int k = 0; k < 8; ++k) {
         if (!service->buffer_info(e->backend, b + k, info + k)) {
             return GGML_STATUS_FAILED;
         }
@@ -611,14 +612,15 @@ ggml_status gn_execute(const ggml_ext_execution_context* e, ggml_tensor* const* 
         pf.off_b   = info[2].shader_offset / 4;
         pf.off_ib  = info[3].shader_offset / 4;
         pf.off_ab  = info[6].shader_offset / 8;
+        pf.off_mx  = info[7].shader_offset / 4;
         const Shader s                        = S(cs_gn_finalize);
         ggml_ext_vulkan_pipeline fin          = {};
         fin.name                              = "cs.gn.finalize";
         fin.spirv                             = s.spirv;
         fin.spirv_size                        = s.size;
-        fin.binding_count                     = 5;
+        fin.binding_count                     = 6;
         fin.push_constant_size                = sizeof(pf);
-        const ggml_ext_vulkan_binding bind[5] = {b[5], b[1], b[2], b[3], b[6]};
+        const ggml_ext_vulkan_binding bind[6] = {b[5], b[1], b[2], b[3], b[6], b[7]};
         const uint32_t groups[3]              = {(planes + 63) / 64, 1, 1};
         if (service->dispatch(e->backend, &fin, bind, &pf, groups) != GGML_STATUS_SUCCESS) {
             return GGML_STATUS_FAILED;

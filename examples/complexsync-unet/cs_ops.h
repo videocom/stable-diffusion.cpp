@@ -47,6 +47,7 @@ enum cs_group_norm_flags : uint32_t {
     CS_GN_PER_FRAME = 2u,  // statistics per frame instead of over all frames
     CS_GN_AFFINE    = 4u,
     CS_GN_IN_BIAS   = 8u,
+    CS_GN_MIX       = 16u,  // frame f takes the statistics of the frames j weighted by mix[f][j]
 };
 
 struct cs_group_norm_attr {
@@ -56,10 +57,11 @@ struct cs_group_norm_attr {
 };
 
 // GroupNorm over x [W, H, C, F] (f32) with an optional SiLU. Inputs, in order: x, optional gamma and
-// beta [C], optional in_bias [C]: a per-channel constant added to x before the norm (a conv bias).
+// beta [C], optional in_bias [C]: a per-channel constant added to x before the norm (a conv bias),
+// optional mix [F, F] (f32, rows sum to 1): row f weighs the frames whose statistics frame f takes.
 struct ggml_tensor* cs_group_norm(struct ggml_context* ctx, struct ggml_tensor* x, struct ggml_tensor* gamma,
                                   struct ggml_tensor* beta, struct ggml_tensor* in_bias, int groups, float eps,
-                                  bool silu, bool per_frame);
+                                  bool silu, bool per_frame, struct ggml_tensor* mix = nullptr);
 
 const cs_group_norm_attr* cs_group_norm_get(const struct ggml_tensor* node);
 ggml_ext_op_t cs_op_group_norm();

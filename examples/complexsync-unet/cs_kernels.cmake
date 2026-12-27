@@ -1,0 +1,90 @@
+# cs_add_kernels(<target>): adds the cs.* custom operators (cs_ops.cpp) and the kernels this build
+# has for them to a target that links ggml.
+set(CS_KERNELS_DIR "${CMAKE_CURRENT_LIST_DIR}")
+
+function(cs_vulkan_shader OUT_VAR GENERATED NAME SOURCE)
+    set(SPV "${GENERATED}/${NAME}.spv")
+    set(HEADER "${GENERATED}/${NAME}.h")
+    add_custom_command(OUTPUT "${HEADER}"
+        COMMAND "${Vulkan_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O ${ARGN}
+                "${CS_KERNELS_DIR}/vulkan/${SOURCE}" -o "${SPV}"
+        COMMAND "${CMAKE_COMMAND}" "-DINPUT=${SPV}" "-DOUTPUT=${HEADER}" "-DNAME=${NAME}"
+                -P "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
+        DEPENDS "${CS_KERNELS_DIR}/vulkan/${SOURCE}" "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
+        BYPRODUCTS "${SPV}" VERBATIM)
+    set(${OUT_VAR} ${${OUT_VAR}} "${HEADER}" PARENT_SCOPE)
+endfunction()
+
+function(cs_add_kernels TARGET)
+    target_sources(${TARGET} PRIVATE "${CS_KERNELS_DIR}/cs_ops.cpp")
+    target_include_directories(${TARGET} PRIVATE "${CS_KERNELS_DIR}")
+
+    if (SD_VULKAN)
+        find_package(Vulkan COMPONENTS glslc REQUIRED)
+        set(GEN "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+        file(MAKE_DIRECTORY "${GEN}")
+        set(HEADERS)
+
+        foreach(X h f)
+            foreach(O h f)
+                foreach(A h f)
+                    set(DEFS)
+                    if (X STREQUAL "f")
+                        list(APPEND DEFS -DX_F32)
+                    endif()
+                    if (O STREQUAL "h")
+                        list(APPEND DEFS -DOUT_F16)
+                    endif()
+                    if (A STREQUAL "h")
+                        list(APPEND DEFS -DACC_F16)
+                    endif()
+                    cs_vulkan_shader(HEADERS "${GEN}" cs_gemm_x${X}_o${O}_a${A} cs_gemm_cm2.comp ${DEFS})
+                    cs_vulkan_shader(HEADERS "${GEN}" cs_gemm_x${X}_o${O}_a${A}_geglu cs_gemm_cm2.comp ${DEFS} -DGEGLU)
+                endforeach()
+            endforeach()
+        endforeach()
+
+        foreach(X h f)
+            foreach(O h f)
+                set(DEFS)
+                if (X STREQUAL "f")
+                    list(APPEND DEFS -DX_F32)
+                endif()
+                if (O STREQUAL "h")
+                    list(APPEND DEFS -DOUT_F16)
+                endif()
+                cs_vulkan_shader(HEADERS "${GEN}" cs_gemm1_x${X}_o${O} cs_gemm_cm1.comp ${DEFS})
+                cs_vulkan_shader(HEADERS "${GEN}" cs_gemm1_x${X}_o${O}_geglu cs_gemm_cm1.comp ${DEFS} -DGEGLU)
+            endforeach()
+        endforeach()
+
+        cs_vulkan_shader(HEADERS "${GEN}" cs_layer_norm_xf_of cs_layer_norm.comp)
+        cs_vulkan_shader(HEADERS "${GEN}" cs_layer_norm_xf_oh cs_layer_norm.comp -DOUT_F16)
+        cs_vulkan_shader(HEADERS "${GEN}" cs_layer_norm_xh_of cs_layer_norm.comp -DX_F16)
+        cs_vulkan_shader(HEADERS "${GEN}" cs_layer_norm_xh_oh cs_layer_norm.comp -DX_F16 -DOUT_F16)
+
+        cs_vulkan_shader(HEADERS "${GEN}" cs_seq_attn_xf_of cs_temporal_attn.comp)
+        cs_vulkan_shader(HEADERS "${GEN}" cs_seq_attn_xf_oh cs_temporal_attn.comp -DOUT_F16)
+        cs_vulkan_shader(HEADERS "${GEN}" cs_seq_attn_xh_of cs_temporal_attn.comp -DX_F16)
+        cs_vulkan_shader(HEADERS "${GEN}" cs_seq_attn_xh_oh cs_temporal_attn.comp -DX_F16 -DOUT_F16)
+        cs_vulkan_shader(HEADERS "${GEN}" cs_add_bias cs_add_bias.comp)
+        cs_vulkan_shader(HEADERS "${GEN}" cs_gn_stats cs_gn_stats.comp)
+        cs_vulkan_shader(HEADERS "${GEN}" cs_gn_finalize cs_gn_finalize.comp)
+        cs_vulkan_shader(HEADERS "${GEN}" cs_gn_apply cs_gn_apply.comp)
+
+        add_custom_target(${TARGET}-shaders DEPENDS ${HEADERS})
+        add_dependencies(${TARGET} ${TARGET}-shaders)
+        target_sources(${TARGET} PRIVATE "${CS_KERNELS_DIR}/vulkan/cs_vulkan.cpp")
+        target_include_directories(${TARGET} PRIVATE "${GEN}")
+        target_compile_definitions(${TARGET} PRIVATE CS_VULKAN)
+    endif()
+
+    if (SD_CUDA)
+        enable_language(CUDA)
+        find_package(CUDAToolkit REQUIRED)
+        target_sources(${TARGET} PRIVATE "${CS_KERNELS_DIR}/cuda/cs_cuda.cu")
+        set_target_properties(${TARGET} PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        target_link_libraries(${TARGET} PRIVATE CUDA::cudart CUDA::cublasLt)
+        target_compile_definitions(${TARGET} PRIVATE CS_CUDA)
+    endif()
+endfunction()

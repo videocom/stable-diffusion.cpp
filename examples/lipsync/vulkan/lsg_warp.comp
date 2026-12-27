@@ -1,0 +1,134 @@
+#version 450
+
+// Reads maps [W, H, C] at every cell of a rectangle plus an offset field given at 1/4 of the
+// window, weighted by a share map of the field's size. See lsg_warp in lsg_ops.h.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint W;
+    uint H;
+    uint C;
+    uint fw;
+    uint fh;
+    uint scale;
+    uint rect_x;
+    uint rect_y;
+    uint cubic;
+    uint conf;
+    uint off_m;
+    uint off_f;
+    uint off_s;
+    uint off_y;
+} p;
+
+layout(binding = 0) readonly buffer M { float data_m[]; };
+layout(binding = 1) readonly buffer F { float data_f[]; };
+layout(binding = 2) readonly buffer S { float data_s[]; };
+layout(binding = 3) writeonly buffer Y { float data_y[]; };
+
+vec4 cubic_weights(float t) {
+    const float a = -0.75;
+    const vec2 d  = vec2(t + 1.0, 2.0 - t);
+    const vec2 n  = vec2(t, 1.0 - t);
+    const vec2 f  = ((a * d - 5.0 * a) * d + 8.0 * a) * d - 4.0 * a;
+    const vec2 g  = ((a + 2.0) * n - (a + 3.0)) * n * n + 1.0;
+    return vec4(f.x, g.x, g.y, f.y);
+}
+
+void main() {
+    const uint ox = gl_GlobalInvocationID.x;
+    const uint oy = gl_GlobalInvocationID.y;
+    if (ox >= p.W || oy >= p.H) {
+        return;
+    }
+    const uint plane = p.W * p.H;
+    const uint o     = p.off_y + oy * p.W + ox;
+    const int u      = int(ox) - int(p.rect_x / p.scale);
+    const int v      = int(oy) - int(p.rect_y / p.scale);
+    const int rw     = int(p.fw * 4u / p.scale);
+    const int rh     = int(p.fh * 4u / p.scale);
+    if (u < 0 || v < 0 || u >= rw || v >= rh) {
+        for (uint c = 0u; c < p.C + p.conf; ++c) {
+            data_y[o + c * plane] = 0.0;
+        }
+        return;
+    }
+
+    // the field and the share at this cell: bilinear, pixel centres aligned, the edge repeated
+    const float inv = float(p.scale) * 0.25;
+    const float sx  = max((float(u) + 0.5) * inv - 0.5, 0.0);
+    const float sy  = max((float(v) + 0.5) * inv - 0.5, 0.0);
+    const uint x0   = min(uint(sx), p.fw - 1u);
+    const uint y0   = min(uint(sy), p.fh - 1u);
+    const uint x1   = min(x0 + 1u, p.fw - 1u);
+    const uint y1   = min(y0 + 1u, p.fh - 1u);
+    const float ax  = sx - float(x0);
+    const float ay  = sy - float(y0);
+    const uint i00  = y0 * p.fw + x0;
+    const uint i01  = y0 * p.fw + x1;
+    const uint i10  = y1 * p.fw + x0;
+    const uint i11  = y1 * p.fw + x1;
+    const uint cell = p.fw * p.fh;
+#define FIELD(buf, base) \
+    mix(mix(buf[base + i00], buf[base + i01], ax), mix(buf[base + i10], buf[base + i11], ax), ay)
+    const float down  = FIELD(data_f, p.off_f);
+    const float right = FIELD(data_f, p.off_f + cell);
+    const float share = FIELD(data_s, p.off_s);
+
+    const float s  = float(p.scale);
+    const float py = float(p.rect_y) + s * float(v) + (s - 1.0) * 0.5 + down;
+    const float px = float(p.rect_x) + s * float(u) + (s - 1.0) * 0.5 + right;
+    const float my = (py + 0.5) / s - 0.5;
+    const float mx = (px + 0.5) / s - 0.5;
+    const float fy = floor(my);
+    const float fx = floor(mx);
+    const float ty = my - fy;
+    const float tx = mx - fx;
+    const int iy   = int(fy);
+    const int ix   = int(fx);
+    const int hx   = int(p.W) - 1;
+    const int hy   = int(p.H) - 1;
+
+    if (p.cubic == 0u) {
+        const uint r0 = uint(clamp(iy, 0, hy)) * p.W;
+        const uint r1 = uint(clamp(iy + 1, 0, hy)) * p.W;
+        const uint c0 = uint(clamp(ix, 0, hx));
+        const uint c1 = uint(clamp(ix + 1, 0, hx));
+        for (uint c = 0u; c < p.C; ++c) {
+            const uint b    = p.off_m + c * plane;
+            const float top = (1.0 - tx) * data_m[b + r0 + c0] + tx * data_m[b + r0 + c1];
+            const float bot = (1.0 - tx) * data_m[b + r1 + c0] + tx * data_m[b + r1 + c1];
+            data_y[o + c * plane] = ((1.0 - ty) * top + ty * bot) * share;
+        }
+    } else {
+        // the weight that takes each place from the reference that matches best, for one reference
+        const float top   = max(share, 0.0);
+        const float ratio = top / max(top, 1e-4);
+        const float part  = ratio * ratio * ratio * ratio;
+        const float near  = min(top * 100.0, 1.0);
+        const float fade  = min(near * near * near * near * part, 1.0);
+        const float best  = part / max(part, 1e-4) * fade;
+        const vec4 wy     = cubic_weights(ty);
+        const vec4 wx     = cubic_weights(tx);
+        uint rows[4];
+        uint cols[4];
+        for (int k = 0; k < 4; ++k) {
+            rows[k] = uint(clamp(iy + k - 1, 0, hy)) * p.W;
+            cols[k] = uint(clamp(ix + k - 1, 0, hx));
+        }
+        for (uint c = 0u; c < p.C; ++c) {
+            const uint b = p.off_m + c * plane;
+            float acc    = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                const float row = wx.x * data_m[b + rows[k] + cols[0]] + wx.y * data_m[b + rows[k] + cols[1]] +
+                                  wx.z * data_m[b + rows[k] + cols[2]] + wx.w * data_m[b + rows[k] + cols[3]];
+                acc += wy[k] * row;
+            }
+            data_y[o + c * plane] = acc * best;
+        }
+    }
+    if (p.conf != 0u) {
+        data_y[o + p.C * plane] = share;
+    }
+}

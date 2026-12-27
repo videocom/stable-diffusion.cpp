@@ -3,6 +3,7 @@
 // Turns per-plane sums into y = x * A + B per (frame, channel) for GroupNorm over [W, H, C, F].
 // in_bias is a per-channel constant added to x before the norm (a conv bias), folded in exactly:
 // sum(x + b) = sum + n b, sum((x + b)^2) = sumsq + 2 b sum + n b^2.
+// With FLAG_MIX frame f takes the statistics of the frames j weighted by mix[f][j] (rows sum to 1).
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -18,17 +19,20 @@ layout(push_constant) uniform Params {
     uint off_b;
     uint off_ib;
     uint off_ab;
+    uint off_mx;
 } p;
 
 const uint FLAG_PER_FRAME = 2u;
 const uint FLAG_AFFINE    = 4u;
 const uint FLAG_IN_BIAS   = 8u;
+const uint FLAG_MIX       = 16u;
 
 layout(binding = 0) readonly buffer St { vec2 data_s[]; };
 layout(binding = 1) readonly buffer G { float data_g[]; };
 layout(binding = 2) readonly buffer B { float data_b[]; };
 layout(binding = 3) readonly buffer IB { float data_ib[]; };
 layout(binding = 4) writeonly buffer AB { vec2 data_ab[]; };
+layout(binding = 5) readonly buffer MX { float data_mx[]; };
 
 void main() {
     const uint i = gl_GlobalInvocationID.x;
@@ -40,6 +44,7 @@ void main() {
     const uint g0 = (c / p.Cg) * p.Cg;
     const bool per_frame = (p.flags & FLAG_PER_FRAME) != 0u;
     const bool in_bias = (p.flags & FLAG_IN_BIAS) != 0u;
+    const bool mix = (p.flags & FLAG_MIX) != 0u;
     const uint f0 = per_frame ? f : 0u;
     const uint f1 = per_frame ? f + 1u : p.F;
     float sum = 0.0;
@@ -49,15 +54,16 @@ void main() {
         float cs = 0.0;
         float cq = 0.0;
         for (uint ff = f0; ff < f1; ++ff) {
+            const float wgt = mix ? data_mx[p.off_mx + f * p.F + ff] : 1.0;
             const vec2 s = data_s[p.off_s + ff * p.C + g0 + k];
-            cs += s.x;
-            cq += s.y;
+            cs += wgt * s.x;
+            cq += wgt * s.y;
         }
-        const float planes = float(f1 - f0);
+        const float planes = mix ? 1.0 : float(f1 - f0);
         sum += cs + planes * p.n * b;
         sq += cq + 2.0 * b * cs + planes * p.n * b * b;
     }
-    const float count = p.n * float(p.Cg) * float(f1 - f0);
+    const float count = p.n * float(p.Cg) * (mix ? 1.0 : float(f1 - f0));
     const float mean = sum / count;
     const float rstd = inversesqrt(sq / count - mean * mean + p.eps);
     const bool affine = (p.flags & FLAG_AFFINE) != 0u;

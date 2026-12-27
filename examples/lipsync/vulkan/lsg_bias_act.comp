@@ -1,0 +1,37 @@
+#version 450
+
+// x [W, H, C, N] (f32) plus one value of bias for each channel, plus skip if there is one, then a
+// ReLU if asked.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint plane;     // W * H
+    uint channels;  // C
+    uint count;     // C * N
+    uint relu;
+    uint skip;
+    uint off_x;
+    uint off_b;
+    uint off_s;
+    uint off_y;
+} p;
+
+layout(binding = 0) readonly buffer X { float data_x[]; };
+layout(binding = 1) readonly buffer B { float data_b[]; };
+layout(binding = 2) readonly buffer S { float data_s[]; };
+layout(binding = 3) writeonly buffer Y { float data_y[]; };
+
+void main() {
+    const uint px = gl_GlobalInvocationID.x;
+    const uint ch = gl_GlobalInvocationID.y;
+    if (px >= p.plane || ch >= p.count) {
+        return;
+    }
+    const uint at = ch * p.plane + px;
+    float v       = data_x[p.off_x + at] + data_b[p.off_b + ch % p.channels];
+    if (p.skip != 0u) {
+        v += data_s[p.off_s + at];
+    }
+    data_y[p.off_y + at] = p.relu != 0u ? max(v, 0.0) : v;
+}

@@ -150,13 +150,21 @@ static bool channel_vector(const ggml_tensor* t, int64_t C) {
 
 static bool group_norm_infer(ggml_tensor* const* in, int n, const void* attributes, ggml_ext_tensor_desc* out) {
     const auto* a = static_cast<const cs_group_norm_attr*>(attributes);
-    const int expected = 1 + ((a->flags & CS_GN_AFFINE) ? 2 : 0) + ((a->flags & CS_GN_IN_BIAS) ? 1 : 0);
+    const int vectors  = ((a->flags & CS_GN_AFFINE) ? 2 : 0) + ((a->flags & CS_GN_IN_BIAS) ? 1 : 0);
+    const int expected = 1 + vectors + ((a->flags & CS_GN_MIX) ? 1 : 0);
     const ggml_tensor* x = in[0];
     if (n != expected || x->type != GGML_TYPE_F32 || a->groups == 0 || x->ne[2] % a->groups != 0) {
         return false;
     }
-    for (int i = 1; i < n; ++i) {
+    for (int i = 1; i <= vectors; ++i) {
         if (!channel_vector(in[i], x->ne[2])) {
+            return false;
+        }
+    }
+    if (a->flags & CS_GN_MIX) {
+        const ggml_tensor* mix = in[n - 1];
+        if ((a->flags & CS_GN_PER_FRAME) || mix->type != GGML_TYPE_F32 || mix->ne[0] != x->ne[3] || mix->ne[1] != x->ne[3] ||
+            ggml_nelements(mix) != x->ne[3] * x->ne[3] || !ggml_is_contiguous(mix)) {
             return false;
         }
     }
@@ -187,12 +195,12 @@ const cs_group_norm_attr* cs_group_norm_get(const ggml_tensor* node) {
 }
 
 ggml_tensor* cs_group_norm(ggml_context* ctx, ggml_tensor* x, ggml_tensor* gamma, ggml_tensor* beta, ggml_tensor* in_bias,
-                           int groups, float eps, bool silu, bool per_frame) {
+                           int groups, float eps, bool silu, bool per_frame, ggml_tensor* mix) {
     cs_group_norm_attr a = {};
     a.eps                = eps;
     a.groups             = (uint32_t)groups;
     a.flags              = (silu ? CS_GN_SILU : 0u) | (per_frame ? CS_GN_PER_FRAME : 0u);
-    ggml_tensor* in[4];
+    ggml_tensor* in[5];
     int n   = 0;
     in[n++] = x;
     if (gamma && beta) {
@@ -203,6 +211,10 @@ ggml_tensor* cs_group_norm(ggml_context* ctx, ggml_tensor* x, ggml_tensor* gamma
     if (in_bias) {
         a.flags |= CS_GN_IN_BIAS;
         in[n++] = in_bias;
+    }
+    if (mix) {
+        a.flags |= CS_GN_MIX;
+        in[n++] = mix;
     }
     ggml_tensor* t = ggml_ext_op_create(ctx, cs_op_group_norm(), in, n, &a);
     GGML_ASSERT(t && "cs_group_norm: invalid operands");

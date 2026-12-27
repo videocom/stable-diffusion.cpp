@@ -1,0 +1,43 @@
+#version 450
+
+// One pass of a Gaussian blur over x [W, H, C] (f32) along W or along H, the edge repeated.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint W;
+    uint H;
+    uint C;
+    uint axis;
+    uint off_x;
+    uint off_y;
+    int radius;
+    float falloff;  // -1 / (2 sigma^2)
+    float norm;     // 1 / the sum of the weights
+} p;
+
+layout(binding = 0) readonly buffer X { float data_x[]; };
+layout(binding = 1) writeonly buffer Y { float data_y[]; };
+
+void main() {
+    const uint px  = gl_GlobalInvocationID.x;
+    const uint row = gl_GlobalInvocationID.y;
+    if (px >= p.W || row >= p.H * p.C) {
+        return;
+    }
+    const uint c    = row / p.H;
+    const int py    = int(row % p.H);
+    const uint base = p.off_x + c * p.H * p.W;
+    float acc       = 0.0;
+    for (int k = -p.radius; k <= p.radius; ++k) {
+        const float w = exp(float(k * k) * p.falloff);
+        uint at;
+        if (p.axis == 0u) {
+            at = uint(py) * p.W + uint(clamp(int(px) + k, 0, int(p.W) - 1));
+        } else {
+            at = uint(clamp(py + k, 0, int(p.H) - 1)) * p.W + px;
+        }
+        acc += w * data_x[base + at];
+    }
+    data_y[p.off_y + row * p.W + px] = acc * p.norm;
+}
